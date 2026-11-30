@@ -4,7 +4,9 @@ This file guides automation agents to develop and validate changes the same
 way CI and the maintainers expect:
 
 - the project is a single Python script plus its packaging (setuptools and
-  Meson) — no special build toolchain is required to run it,
+  Meson) — no special build toolchain is required to run it, and it needs
+  only the Python standard library (PyYAML is optional and only used for the
+  DSP board configuration),
 - run the stand-alone unit test suite before opening/updating a PR, and
 - follow the project commit-message style with a `Signed-off-by` trailer.
 
