@@ -267,6 +267,54 @@ SOCKET_COLLISION_SUFFIXED = (
 # device there is.
 SOCKET_PER_MOUNT_CLASSES = ('audio', 'display')
 
+# Variable one mounted socket names itself to its clients with: the
+# container-side path pattern it is mounted at, the variable, and the format of
+# the value.
+#
+# A stock image's PulseAudio, PipeWire or Wayland client finds the socket from
+# these with no extra configuration on the docker run command line, which is
+# the whole point of setting them.
+#
+# They are carried by the device that mounts the socket they name rather than
+# by the spec as a whole, so asking for 'display1' is what sets
+# WAYLAND_DISPLAY=wayland-1: a variable and the socket it points at arrive
+# together, and a container is never told about a session's socket it was not
+# handed.
+#
+# Each holds one value, so a device handing over several sockets can only name
+# one of them and say nothing of the rest. '<class>:all' therefore mounts them
+# and names none, leaving the choice to whoever asked for every socket; only
+# XDG_RUNTIME_DIR, which is the same for all of them, stays (see
+# runtime_dir_only()).
+#
+# The value is derived from the container path the socket was mounted at -- the
+# path the spec hands over, numbered or suffixed as generate_mounts_cdi()
+# mounted it -- so it cannot name a socket that is not there.
+#
+# The patterns are therefore container-side too: these are the normalised /run
+# paths and not the per-user ones a host may keep, and '/run/pulse/native*'
+# covers the suffixed sessions (native-1 upwards) as well as the first.
+#
+# PULSE_SERVER takes a 'unix:' scheme and PIPEWIRE_REMOTE the bare path, while
+# WAYLAND_DISPLAY takes the basename alone, a Wayland client resolving it
+# against XDG_RUNTIME_DIR (see SOCKET_RUNTIME_DIR). The camera socket has no
+# entry: no variable names it, its client being given the path by the
+# application.
+SOCKET_ENV_VARS = (
+    ('/run/pulse/native*', 'PULSE_SERVER', 'unix:%(path)s'),
+    ('/run/pipewire/pipewire-*', 'PIPEWIRE_REMOTE', '%(path)s'),
+    ('/run/wayland-*', 'WAYLAND_DISPLAY', '%(name)s'),
+)
+
+# Variable naming the directory the sockets are mounted in, and that directory.
+#
+# It is carried by every device that names a socket at all, since a client
+# resolving a relative socket name -- which is what WAYLAND_DISPLAY is -- lands
+# on the mount only if this points at the directory holding it. Every socket is
+# presented under /run (see SOCKET_CONTAINER_DIRS), so that is the value.
+SOCKET_RUNTIME_DIR_VAR = 'XDG_RUNTIME_DIR'
+SOCKET_RUNTIME_DIR = '/run'
+
 def node_gid_map(cdiclass: str, nodes: list[str] | None = None,
                  gid: int | None = None, what: str = "nodes") -> dict[str, int]:
     """Map each device node of one class to the group to grant for it.
@@ -701,12 +749,121 @@ def unique_container_path(containerpath: str, taken: set[str]) -> str:
             return candidate
         index += 1
 
+def socket_env_entries(containerpath: str) -> list[str]:
+    """Build the env entries naming one mounted socket to its clients.
+
+    The variables belong to the socket rather than to the class: they are
+    carried by the device that mounts this path, so a container asking for
+    'display1' is told WAYLAND_DISPLAY=wayland-1 and a container asking for
+    'display0' is told wayland-0, each naming the socket it was actually handed
+    and no other session's.
+
+    The value is derived from the container path, which is where the socket was
+    mounted and so what the spec hands over: numbered for a display or PipeWire
+    socket (see SOCKET_RENUMBERED) and suffixed for a second PulseAudio session
+    (see SOCKET_COLLISION_SUFFIXED), neither of which the host path shows. The
+    index in the value is therefore the same one the device name carries.
+
+    Which variable a path names itself with is SOCKET_ENV_VARS; a path matching
+    none of them -- the camera server's -- names none and gets no entry at all,
+    not even the runtime directory.
+
+    XDG_RUNTIME_DIR comes with any variable that is emitted, being the
+    directory the sockets were mounted in; a client resolving a relative name
+    against it lands on the mount. For a Wayland socket it is taken from the
+    socket's own container path, since WAYLAND_DISPLAY is only its basename
+    and the two together must name exactly that path.
+
+    Nothing is taken from the generator's own environment. A variable set there
+    describes the host, not the container: a host XDG_RUNTIME_DIR=/custom/run
+    with WAYLAND_DISPLAY=wayland-9 would send the client of a device that
+    mounted /run/wayland-1 looking for /custom/run/wayland-9, which is not
+    there. Every value names the socket this device mounted, and nothing else.
+    """
+    entries = []
+    path = PurePosixPath(containerpath)
+    runtimedir = SOCKET_RUNTIME_DIR
+
+    for pattern, variable, template in SOCKET_ENV_VARS:
+        if not glob_matches(pattern, containerpath):
+            continue
+        entries.append("%s=%s" % (variable, template % {"path": containerpath,
+                                                        "name": path.name}))
+        if variable == "WAYLAND_DISPLAY":
+            runtimedir = str(path.parent)
+
+    if entries:
+        entries.append("%s=%s" % (SOCKET_RUNTIME_DIR_VAR, runtimedir))
+
+    return entries
+
+def merge_env_entries(entrylists: list[list[str]]) -> list[str]:
+    """Merge the env of several sockets, keeping the first value per variable.
+
+    This is for a device that hands over more than one socket -- the single
+    device of a class that is not per-mount. A variable still holds one value
+    there, so the socket that comes first wins: the one served system-wide,
+    else the lowest session's, find_sockets() having returned them in that
+    order. A container wanting another session's socket asks for the device
+    that mounts it, which names it on its own.
+
+    Variables of different sockets do not compete, so a host running both sound
+    servers has PULSE_SERVER from its PulseAudio socket and PIPEWIRE_REMOTE
+    from its PipeWire one, each naming its own.
+
+    XDG_RUNTIME_DIR is put last whichever socket contributed it, the directory
+    being the same for all of them and the variable reading as what it is: the
+    place the sockets above were mounted in.
+    """
+    merged = {}
+    for entries in entrylists:
+        for entry in entries:
+            variable, _, value = entry.partition("=")
+            merged.setdefault(variable, value)
+    runtimedir = merged.pop(SOCKET_RUNTIME_DIR_VAR, None)
+    if runtimedir is not None:
+        merged[SOCKET_RUNTIME_DIR_VAR] = runtimedir
+    return ["%s=%s" % item for item in merged.items()]
+
+def runtime_dir_only(entries: list[str]) -> list[str]:
+    """Return the XDG_RUNTIME_DIR entry of a set of socket variables, if any.
+
+    What is left for a device that hands over every socket of its class at once
+    (see generate_sockets_cdi()). PULSE_SERVER, PIPEWIRE_REMOTE and
+    WAYLAND_DISPLAY each hold one value, so on such a device they would have to
+    name one of the sockets handed over and say nothing about the others: a
+    container given three Wayland sessions and told WAYLAND_DISPLAY=wayland-0
+    reads that as the display to use, when all the device meant was that it
+    carries the lot. Which one won would be find_sockets() order -- the lowest
+    session, not the one the container wants -- and nothing on the device would
+    say a choice had been made at all.
+
+    So the ':all' device mounts them and names none, leaving the choice to
+    whoever asked for every socket: either the command line sets the variable,
+    or the container asks for the per-socket device instead, which names its own
+    (see socket_env_entries()).
+
+    XDG_RUNTIME_DIR stays because it is the one variable that is not a choice
+    between the sockets: it is the directory all of them were mounted in, the
+    same value whichever is used, and a client resolving a relative name set on
+    the command line still needs it to land on the mount.
+    """
+    return [entry for entry in entries
+            if entry.partition("=")[0] == SOCKET_RUNTIME_DIR_VAR]
+
 def socket_container_edits(mounts: list[dict],
-                           gidmap: dict[str, int] | None = None) -> dict:
+                           gidmap: dict[str, int] | None = None,
+                           namesockets: bool = True) -> dict:
     """Build the containerEdits of one socket-backed device.
 
-    The device mounts the sockets it was given and grants the groups that own
-    them.
+    The device mounts the sockets it was given, carries the variables naming
+    them and grants the groups that own them.
+
+    The variables and the mounts have to arrive together for a client to find
+    anything: a variable without its mount points at a path that is not there,
+    and a mount without its variable has to be named on the command line
+    instead. namesockets=False keeps only XDG_RUNTIME_DIR, which is what a
+    device handing over every socket at once carries (see runtime_dir_only()).
 
     additionalGids is the group of each socket this device mounts, read off the
     host socket by node_gid_map() and keyed on the host path the mount came
@@ -715,10 +872,19 @@ def socket_container_edits(mounts: list[dict],
     container opens the socket with the host's permissions still on it and
     joining its group is the only way in.
 
-    The fields are emitted in ContainerEdits struct order -- mounts, then
-    additionalGids -- and the groups are left out when the sockets named none.
+    The fields are emitted in ContainerEdits struct order -- env, mounts,
+    additionalGids -- and each is left out when it has nothing in it: a device
+    whose sockets name no variable carries no env, and one whose sockets named
+    no group grants nothing.
     """
-    edits = {"mounts": list(mounts)}
+    edits = {}
+    env = merge_env_entries([socket_env_entries(mount["containerPath"])
+                             for mount in mounts])
+    if not namesockets:
+        env = runtime_dir_only(env)
+    if env:
+        edits["env"] = env
+    edits["mounts"] = list(mounts)
     # The group of each socket mounted here, looked up by the host path the
     # mount was built from: that is what node_gid_map() keyed its answer on,
     # the container path being this generator's own naming (see
@@ -749,12 +915,23 @@ def generate_sockets_cdi(nickname: str, sockets: list[str],
     whatever number of sockets it has. It carries exactly what '<nickname>0'
     does.
 
-    '<nickname>:all' carries every mount either way.
+    Every device also carries the variables naming the sockets it mounts, which
+    is why asking for one display rather than another is enough to be pointed
+    at it: a per-socket device names its own socket and nothing else, with the
+    index in the value the one the device name carries (see
+    socket_env_entries()).
 
     gidmap is the group of each host socket, from node_gid_map(). Each device
     grants the groups of the sockets it mounts and no others, so a container
     asking for one session's display joins that session's group alone, and
     '<nickname>:all' every group among them (see socket_container_edits()).
+
+    '<nickname>:all' carries every mount, and with it every group, but names no
+    socket: the variables each hold one value and would have to point at one of
+    the sockets it hands over while saying nothing of the rest, so it mounts
+    them and leaves the choice to whoever asked for all of them (see
+    runtime_dir_only()). XDG_RUNTIME_DIR it still carries, that being the
+    directory they were all mounted in rather than a choice between them.
     """
     if not sockets:
         logging.debug("No sockets found for '%s'; no CDI entries generated",
@@ -782,7 +959,8 @@ def generate_sockets_cdi(nickname: str, sockets: list[str],
                         "containerEdits": socket_container_edits(mounts,
                                                                  gidmap)})
     devices.append({"name": nickname + ":all",
-                    "containerEdits": socket_container_edits(mounts, gidmap)})
+                    "containerEdits": socket_container_edits(
+                        mounts, gidmap, namesockets=False)})
     return devices
 
 def generate_devicenodes_cdi(nickname: str, filesglob: list[str],
@@ -1057,6 +1235,9 @@ def main() -> int:
     adsps_cdi = []
     gdsps_cdi = []
 
+    audiosockets = []
+    displaysockets = []
+
     # GPU
     # Device nodes: render, card, kgsl-3d
     if 'gpu' in enabled_classes:
@@ -1093,14 +1274,16 @@ def main() -> int:
         camera_cdi = generate_sockets_cdi('camera', camerasockets, cameragids)
 
     # Audio
-    # Socket mounts: pulse, pipewire
+    # Socket mounts: pulse, pipewire; each device emits PULSE_SERVER or
+    # PIPEWIRE_REMOTE for the socket it mounts, and XDG_RUNTIME_DIR
     if 'audio' in enabled_classes:
         audiosockets = find_sockets('audio')
         audiogids = resolve_gids('audio', audiosockets, "sockets")
         audio_cdi = generate_sockets_cdi('audio', audiosockets, audiogids)
 
     # Display
-    # Socket mounts: wayland
+    # Socket mounts: wayland; each device emits WAYLAND_DISPLAY for the socket
+    # it mounts, and XDG_RUNTIME_DIR
     if 'display' in enabled_classes:
         displaysockets = find_sockets('display')
         displaygids = resolve_gids('display', displaysockets, "sockets")
@@ -1231,7 +1414,13 @@ def main() -> int:
 
             continue
 
-        cdi = build_cdi_spec(cdiclass, devices, enventries, mountentries)
+        # A variable pointing a client at a socket, and the groups owning the
+        # paths a device hands over, are both on the device itself, put there
+        # by generate_sockets_cdi() and generate_devicenodes_cdi(); what is
+        # left here is what the run found for every class alike.
+        classenv = list(enventries)
+
+        cdi = build_cdi_spec(cdiclass, devices, classenv, mountentries)
         if args.dry_run:
             logging.info("Dry run: skipping CDI JSON write to %s", cdipath)
             continue
