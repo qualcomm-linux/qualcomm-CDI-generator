@@ -37,7 +37,8 @@ Important:
 Before opening/updating a PR, run the stand-alone test suite. The structural
 tests need only the Python standard library; the validation tests
 additionally need the `cdi` tool on `PATH` (or via the `CDI_TOOL`
-environment variable) and are skipped when it is absent:
+environment variable) and are skipped when it is absent, and the board
+configuration tests need PyYAML and are skipped without it:
 
 ```sh
 python3 -m unittest discover -s tests -v
