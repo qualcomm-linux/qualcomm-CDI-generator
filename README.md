@@ -64,39 +64,180 @@ On the target, run the CDI generator as root. The output directory `/run/cdi` is
 # qualcomm-cdi-generator.py
 ```
 
-The tool probes the hardware, writes one CDI JSON file per device class under `/run/cdi`, and writes a hook script to `/bin/vendorhook`. Run with `-v` to see what was found and written, or `-vv` for full debug output.
+The tool probes the hardware and writes one CDI JSON file per device class under `/run/cdi`. Nothing is written anywhere else. Run with `-v` to see what was found and written, or `-vv` for full debug output.
 
 ### Command-line options
 
 | Option | Long form | Default | Description |
 |--------|-----------|---------|-------------|
 | `-d` | `--destdir` | `/` | Root directory for all output paths |
-| `-H` | `--hookfilename` | `vendorhook` | Hook script filename written under `<destdir>/bin/` |
 | `-c` | `--cdifilename` | `qualcomm.json` | CDI filename base; the device class is inserted before the extension, e.g. `qualcomm.json` → `qualcomm-gpu.json` |
 | `-C` | `--classes` | all | Comma-separated list of CDI classes to generate. Available: `gpu`, `v4l2`, `dmaheap`, `fastrpc-cdsp`, `fastrpc-adsp` |
+| `-g` | `--gid` | from the host nodes | gid to grant via `additionalGids`, replacing the group read from each host device node; must be between 1 and 4294967294 |
 | `-n` | `--dry-run` | off | Probe devices but do not write any files |
 | `-v` | `--verbose` | off | Increase verbosity; use `-vv` for debug output |
+
+### Group access
+
+A container reaches the device nodes a spec hands it by being put into the
+groups that own them. That is `containerEdits.additionalGids`: the groups
+owning the host paths, added to the container's supplementary groups and
+nothing else — no group is picked for the container, which is also what makes
+`--gid` a replacement rather than an addition.
+
+**The groups are on the devices, not on the spec.** Each device grants the
+groups owning the paths *it* hands over, so a container joins the groups of what
+it asked for:
+
+```json
+    {
+      "name": "video0",
+      "containerEdits": {
+        "deviceNodes": [
+          { "path": "/dev/video0" }
+        ],
+        "additionalGids": [ 44 ]
+      }
+    }
+```
+
+CDI allows `additionalGids` on any `containerEdits`, the spec's own or a single
+device's, and the device is where it belongs. The spec level applies to every
+device in the file, so a grant there would put every container into every group
+the class spans whatever it asked for: a request for `/dev/video0` would also
+join the vendor group of the node beside it — a group the container was handed
+no path for. A device grants one group, or the groups of the several paths it
+hands over, and no more.
+
+No spec carries a top-level `containerEdits.additionalGids` at all.
+
+Access is expressed entirely within the CDI spec. The generated files carry no
+`hooks`, so nothing of the generator's runs on the host at container start, and
+the permissions of the host device nodes are never changed.
+
+The group is read from the host node, because that is the group the driver and
+its udev rules actually hand the device to, and it varies per board — a render
+node is `render` on one target and the container user's primary group on
+another. Reading it keeps the spec matched to the hardware it was generated on
+instead of a compiled-in guess. The generator only reads the group; it does not
+change it.
+
+The group is resolved **per path**, not per class, because one class can span
+several groups on a single board — a target may expose `/dev/video32` in `video`
+while a node alongside it belongs to a vendor group:
+
+```
+INFO: Groups for 'v4l2' nodes: 44 (30 node(s)), 1002 (2 node(s))
+```
+
+Each device then grants the groups of its own paths. A per-node device grants
+the one group owning its node, and a catch-all, which does hand over the lot,
+grants every group among them:
+
+| Device | Hands over | `additionalGids` |
+|--------|------------|------------------|
+| `video0` | `/dev/video0` (group 44) | `[ 44 ]` |
+| `video32` | `/dev/video32` (group 1002) | `[ 1002 ]` |
+| `video:all` | every video node | `[ 44, 1002 ]` |
+| `renderD128` | `/dev/dri/renderD128` (group 110) | `[ 110 ]` |
+| `dmaheap-system` | `/dev/dma_heap/system` (group 1000) | `[ 1000 ]` |
+
+Granting only the most common group on a device handing over several paths would
+leave exactly the paths that differ unreachable inside the container. Granting
+anything *beyond* the device's own paths is not done either — a device lists what
+owns the paths it hands over and no `gid` chosen for the container.
+
+A container whose user needs one of those groups as a supplementary group gets
+it from the spec; one that needs some other group is given it on the `docker
+run` command line, which is where a choice about the container's own identity
+belongs.
+
+#### When there is no group to read
+
+**There is no fallback.** The group read off the host path is the only thing a
+`gid` comes from, so a path that has none to read names none:
+
+| The path | What the spec says |
+|----------|--------------------|
+| could not be `stat()`ed — it vanished between the glob and the `stat` | nothing granted for it |
+| is owned by group `root` | nothing granted for it |
+| is owned by any other group | that group, in `additionalGids` |
+
+A `root:root` node is passed over because it has no group to join in the first
+place, and the runtime drops a `0` entry from `additionalGids`, so honouring it
+would grant an unprivileged container nothing.
+
+Nothing is substituted in either case — no group name looked up for the class,
+no number compiled into the generator. A spec names the groups owning the paths
+it hands over and no group picked for the container, and no number would be the
+right one to pick anyway: `1000` is the container user's primary group under
+qualcomm-linux (user `weston`) but not under every image, Debian/Ubuntu having
+user `ubuntu` at uid 1000 with primary gid 1001. The nodes a working target
+exposes carry a group of their own, which is the number that is actually right
+for the board, and it is logged under `-vv` when there is none:
+
+```
+DEBUG: Cannot stat /dev/video0 for its group, naming none: [Errno 2] No such file or directory
+DEBUG: /dev/dma_heap/system is owned by group root, naming no group for it
+```
+
+> **Note:** a node the host leaves `root:root` is therefore reachable only by a
+> container running as root. There is no group to grant for it. Pass `--gid` if
+> such a node has to be reached by an unprivileged container user.
+
+Override the resolution for all classes at once:
+
+```shell
+# qualcomm-cdi-generator.py --gid 1000
+```
+
+`--gid` replaces the group read from the host paths for every path and class,
+so every device grants exactly that one group, and it is what names a group on a
+path that has none of its own. It has to be between 1 and 4294967294:
+
+* gid 0 is root, which `additionalGids` drops and the runtime skips, so
+  `--gid 0` would replace the host groups with nothing at all.
+* CDI carries a gid as a `uint32`, so nothing above 4294967295 can be written
+  into a spec, and 4294967295 itself is `(gid_t)-1`, which the kernel reserves
+  to mean no group.
+
+Anything outside that range is refused by the parser before anything is
+probed or written:
+
+```shell
+# qualcomm-cdi-generator.py --gid 0
+qualcomm-cdi-generator.py: error: argument -g/--gid: 0 is not a gid that can be granted; it must be between 1 and 4294967294
+```
+
+> **Note:** `additionalGids` is defined from CDI 0.7.0 on, which the generated
+> specs declare, so the container runtime has to understand that version. See
+> [Requirements](#requirements) for the Podman and Docker versions this was
+> checked against.
 
 ### Example session
 
 ```shell
 (cdi) root@ventunoq:~# qualcomm-cdi-generator.py -v
 INFO: Starting Qualcomm CDI generation
-INFO: Config: destdir=/, hookfilename=vendorhook, cdifilename=qualcomm.json, dry_run=False
+INFO: Config: destdir=/, cdifilename=qualcomm.json, dry_run=False
+INFO: Groups to grant: from the host device nodes
 INFO: Found 1 nodes for pattern /dev/dri/renderD*
+INFO: Group for 'gpu' nodes: 110
 INFO: Generating CDI entries for 'renderD' with 1 node(s)
 INFO: Found 30 nodes for pattern /dev/video*
+INFO: Group for 'v4l2' nodes: 44
 INFO: Generating CDI entries for 'video' with 30 node(s)
 INFO: Found 1 nodes for pattern /dev/dma_heap/*system
+INFO: Group for 'dmaheap' nodes: 1000
 INFO: Generating CDI entries for 'dmaheap-system' with 1 node(s)
 INFO: Found 2 nodes for pattern /dev/fastrpc-cdsp*
+INFO: Group for 'fastrpc-cdsp' nodes: 1000
 INFO: Generating CDI entries for 'fastrpc-cdsp' with 2 node(s)
 INFO: Found 1 nodes for pattern /dev/fastrpc-adsp*
+INFO: Group for 'fastrpc-adsp' nodes: 1000
 INFO: Generating CDI entries for 'fastrpc-adsp' with 1 node(s)
-INFO: Total nodes aggregated for hook: 35
 INFO: Detected Arduino Monza from devicetree
 INFO: Found 14 nodes for pattern /usr/share/*/*/*/*/dsp/
-INFO: Wrote hook script: /bin/vendorhook
 WARNING: Old style monolithic CDI detected, removing /run/cdi/qualcomm.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-gpu.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-v4l2.json
@@ -216,21 +357,25 @@ To generate only the fastrpc classes:
 ```shell
 (cdi) root@ventunoq:~# qualcomm-cdi-generator.py --classes fastrpc-cdsp,fastrpc-adsp -v
 INFO: Starting Qualcomm CDI generation
-INFO: Config: destdir=/, hookfilename=vendorhook, cdifilename=qualcomm.json, dry_run=False
+INFO: Config: destdir=/, cdifilename=qualcomm.json, dry_run=False
+INFO: Groups to grant: from the host device nodes
 INFO: Found 1 nodes for pattern /dev/dri/renderD*
+INFO: Group for 'gpu' nodes: 110
 INFO: Generating CDI entries for 'renderD' with 1 node(s)
 INFO: Found 30 nodes for pattern /dev/video*
+INFO: Group for 'v4l2' nodes: 44
 INFO: Generating CDI entries for 'video' with 30 node(s)
 INFO: Found 1 nodes for pattern /dev/dma_heap/*system
+INFO: Group for 'dmaheap' nodes: 1000
 INFO: Generating CDI entries for 'dmaheap-system' with 1 node(s)
 INFO: Found 2 nodes for pattern /dev/fastrpc-cdsp*
+INFO: Group for 'fastrpc-cdsp' nodes: 1000
 INFO: Generating CDI entries for 'fastrpc-cdsp' with 2 node(s)
 INFO: Found 1 nodes for pattern /dev/fastrpc-adsp*
+INFO: Group for 'fastrpc-adsp' nodes: 1000
 INFO: Generating CDI entries for 'fastrpc-adsp' with 1 node(s)
-INFO: Total nodes aggregated for hook: 35
 INFO: Detected Arduino Monza from devicetree
 INFO: Found 14 nodes for pattern /usr/share/*/*/*/*/dsp/
-INFO: Wrote hook script: /bin/vendorhook
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-fastrpc-cdsp.json
 INFO: Wrote CDI JSON: /run/cdi/qualcomm-fastrpc-adsp.json
 INFO: Completed Qualcomm CDI generation
@@ -243,28 +388,32 @@ The tool writes one JSON file per device class. Each file has a `kind` matching 
 Example `qualcomm-gpu.json`:
 ```json
 {
-  "cdiVersion": "0.6.0",
+  "cdiVersion": "0.7.0",
   "kind": "qualcomm.com/gpu",
   "devices": [
     {
       "name": "renderD128",
       "containerEdits": {
-        "deviceNodes": [ { "path": "/dev/dri/renderD128" } ]
+        "deviceNodes": [ { "path": "/dev/dri/renderD128" } ],
+        "additionalGids": [ 110 ]
       }
     },
     {
       "name": "renderD:all",
       "containerEdits": {
-        "deviceNodes": [ { "path": "/dev/dri/renderD128" } ]
+        "deviceNodes": [ { "path": "/dev/dri/renderD128" } ],
+        "additionalGids": [ 110 ]
       }
     }
   ],
   "containerEdits": {
-    "hooks": [ { "hookName": "createContainer", "path": "/bin/vendorhook" } ],
     "env": [ "MACHINE_NAME=Qualcomm Technologies, Inc. Robotics RB3gen2" ]
   }
 }
 ```
+
+Access is expressed by `additionalGids` alone, on each device (see [Group
+access](#group-access)); there are no `hooks` in any generated file.
 
 ## Validating generated CDI files
 
