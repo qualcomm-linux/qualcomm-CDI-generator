@@ -81,6 +81,27 @@ FAKE_NODES = {
 }
 
 
+# The file each class's spec is written to. A spec is named after the vendor
+# namespace its 'kind' is in, so the class that is nobody's hardware in
+# particular -- the kernel's video interface -- is linux-<class>.json, and the
+# Qualcomm hardware ones qualcomm-<class>.json.
+#
+# Spelled out rather than asked of the generator: a class moving from one
+# namespace to the other renames the file a container runtime reads, so it has
+# to be changed here too.
+SPEC_FILES = {
+    "gpu":          "qualcomm-gpu.json",
+    "v4l2":         "linux-v4l2.json",
+    "dmaheap":      "qualcomm-dmaheap.json",
+    "fastrpc-cdsp": "qualcomm-fastrpc-cdsp.json",
+    "fastrpc-adsp": "qualcomm-fastrpc-adsp.json",
+}
+
+# Every CDI file a fully-populated synthetic host writes, which is one per
+# class.
+FAKE_CDI_FILES = sorted(SPEC_FILES.values())
+
+
 def fake_stat(gids, fake_nodes=FAKE_NODES):
     """Return an os.stat replacement reporting controlled device node groups.
 
@@ -385,6 +406,50 @@ class StructuralTests(unittest.TestCase):
         for key in gen.spec_annotations(gen.CDI_VENDOR):
             self.assertTrue(key.startswith(gen.CDI_VENDOR + "/"), key)
 
+    def test_annotation_keys_follow_the_vendor_of_their_spec(self):
+        # The keys are qualified with the vendor of the spec they are emitted
+        # on, so a linux.org spec carries no qualcomm.com metadata.
+        spec = gen.build_cdi_spec("v4l2", [], [], [])
+        self.assertEqual(spec["annotations"],
+                         gen.spec_annotations(gen.LINUX_VENDOR))
+        for key in spec["annotations"]:
+            self.assertTrue(key.startswith(gen.LINUX_VENDOR + "/"), key)
+
+    def test_every_class_names_its_own_vendor_in_the_kind(self):
+        # A kind names the vendor whose interface the class is: the kernel's
+        # video interface is linux.org, and the hardware classes qualcomm.com.
+        for cdiclass, filename in sorted(SPEC_FILES.items()):
+            vendor = (gen.LINUX_VENDOR if filename.startswith("linux-")
+                      else gen.CDI_VENDOR)
+            self.assertEqual(gen.build_cdi_spec(cdiclass, [], [], [])["kind"],
+                             vendor + "/" + cdiclass, cdiclass)
+
+    def test_a_spec_file_is_named_after_its_vendor(self):
+        # The file name carries the vendor as well, so a 'kind' is readable off
+        # the file holding it and a reader of /run/cdi sees which namespace
+        # each spec is in without opening anything.
+        for cdiclass, filename in sorted(SPEC_FILES.items()):
+            self.assertEqual(
+                gen.class_spec_filename(cdiclass, "qualcomm", ".json"),
+                filename, cdiclass)
+
+    def test_cdifilename_renames_only_the_qualcomm_specs(self):
+        # --cdifilename sets the Qualcomm base name and renames those specs
+        # with it; the other namespaces follow their own vendor instead, the
+        # option being a base name rather than a prefix for every kind.
+        self.assertEqual(gen.class_spec_filename("gpu", "custom", ".json"),
+                         "custom-gpu.json")
+        self.assertEqual(gen.class_spec_filename("v4l2", "custom", ".json"),
+                         "linux-v4l2.json")
+
+    def test_class_vendor_defaults_to_qualcomm(self):
+        # Only the classes CLASS_VENDOR names are elsewhere; anything else,
+        # including a class added later, is Qualcomm hardware.
+        self.assertEqual(gen.class_vendor("v4l2"), gen.LINUX_VENDOR)
+        for cdiclass in ("gpu", "dmaheap", "fastrpc-cdsp", "brandnew"):
+            self.assertEqual(gen.class_vendor(cdiclass), gen.CDI_VENDOR,
+                             cdiclass)
+
     def test_annotations_version_is_supported(self):
         # 'annotations' was added in CDI 0.6.0; emitting it under an older
         # version would make the spec fail validation.
@@ -458,7 +523,7 @@ class StructuralTests(unittest.TestCase):
 
     def test_is_generated_cdi_recognises_this_tool_s_own_file(self):
         with tempfile.TemporaryDirectory() as d:
-            path = Path(d) / "qualcomm-gpu.json"
+            path = Path(d) / SPEC_FILES["gpu"]
             path.write_text(json.dumps(gen.build_cdi_spec("gpu", [], [], [])))
             self.assertTrue(gen.is_generated_cdi(path))
 
@@ -466,7 +531,7 @@ class StructuralTests(unittest.TestCase):
         # A spec dropped in by hand or by another generator is not ours to
         # remove, and neither is a file that is not a spec at all.
         with tempfile.TemporaryDirectory() as d:
-            path = Path(d) / "qualcomm-gpu.json"
+            path = Path(d) / SPEC_FILES["gpu"]
             for text in ('{"cdiVersion": "0.7.0", "kind": "qualcomm.com/gpu"}',
                          '{"annotations": {"other.com/generated-by": "someone"}}',
                          '{"annotations": "not even a map"}',
@@ -522,7 +587,7 @@ class StructuralTests(unittest.TestCase):
         # equal the spec build_cdi_spec() produced.
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(run_generator(["-d", d, "-C", "v4l2"]), 0)
-            written = self._spec(d, "qualcomm-v4l2.json")
+            written = self._spec(d, SPEC_FILES["v4l2"])
             self.assertEqual(written, json.loads(json.dumps(written)))
             self.assertEqual(written["cdiVersion"], gen.CDI_VERSION)
             self.assertIn("devices", written)
@@ -557,7 +622,7 @@ class StructuralTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cdi_dir = Path(d) / "run" / "cdi"
             cdi_dir.mkdir(parents=True)
-            stale = cdi_dir / "qualcomm-gpu.json"
+            stale = cdi_dir / SPEC_FILES["gpu"]
             stale.write_text(json.dumps(gen.build_cdi_spec("gpu", [], [], [])))
 
             self.assertEqual(run_generator(["-d", d], fake_nodes=nonodes), 0)
@@ -573,7 +638,7 @@ class StructuralTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cdi_dir = Path(d) / "run" / "cdi"
             cdi_dir.mkdir(parents=True)
-            theirs = cdi_dir / "qualcomm-gpu.json"
+            theirs = cdi_dir / SPEC_FILES["gpu"]
             theirs.write_text(foreign)
 
             self.assertEqual(run_generator(["-d", d], fake_nodes=nonodes), 0)
@@ -601,7 +666,7 @@ class StructuralTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cdi_dir = Path(d) / "run" / "cdi"
             cdi_dir.mkdir(parents=True)
-            stale = cdi_dir / "qualcomm-gpu.json"
+            stale = cdi_dir / SPEC_FILES["gpu"]
             stale.write_text(json.dumps(gen.build_cdi_spec("gpu", [], [], [])))
             before = stale.read_text()
 
@@ -609,7 +674,7 @@ class StructuralTests(unittest.TestCase):
                                            fake_nodes=nonodes), 0)
 
             self.assertEqual([p.name for p in cdi_dir.iterdir()],
-                             ["qualcomm-gpu.json"])
+                             [SPEC_FILES["gpu"]])
             self.assertEqual(stale.read_text(), before)
 
     def test_a_dry_run_writes_nothing(self):
@@ -622,8 +687,8 @@ class StructuralTests(unittest.TestCase):
         # so a run scoped to one class cannot clear the specs another run
         # generated. Only a class the run was asked for is reconsidered.
         nonodes = dict.fromkeys(FAKE_NODES, [])
-        others = ["qualcomm-%s.json" % c
-                  for c in gen.known_classes if c != "fastrpc-cdsp"]
+        others = [f for f in FAKE_CDI_FILES
+                  if f != SPEC_FILES["fastrpc-cdsp"]]
         with tempfile.TemporaryDirectory() as d:
             cdi_dir = Path(d) / "run" / "cdi"
             cdi_dir.mkdir(parents=True)
@@ -691,7 +756,7 @@ class StructuralTests(unittest.TestCase):
                                       ("dmaheap", [992]),
                                       ("fastrpc-cdsp", [999]),
                                       ("fastrpc-adsp", [999])):
-                filename = "qualcomm-%s.json" % cdiclass
+                filename = SPEC_FILES[cdiclass]
                 devicegids = self._device_gids(self._spec(d, filename))
                 self.assertTrue(devicegids, filename)
                 for name, gids in devicegids.items():
@@ -703,7 +768,7 @@ class StructuralTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             nodegids = {"/dev/video0": 44, "/dev/video1": 1002}
             self.assertEqual(run_generator(["-d", d], node_gids=nodegids), 0)
-            devicegids = self._device_gids(self._spec(d, "qualcomm-v4l2.json"))
+            devicegids = self._device_gids(self._spec(d, SPEC_FILES["v4l2"]))
             self.assertEqual(devicegids["video0"], [44])
             self.assertEqual(devicegids["video1"], [1002])
             self.assertEqual(devicegids["video:all"], [44, 1002])
@@ -714,7 +779,7 @@ class StructuralTests(unittest.TestCase):
         # container.
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(run_generator(["-d", d]), 0)
-            devicegids = self._device_gids(self._spec(d, "qualcomm-v4l2.json"))
+            devicegids = self._device_gids(self._spec(d, SPEC_FILES["v4l2"]))
             self.assertTrue(devicegids)
             for name, gids in devicegids.items():
                 self.assertIsNone(gids, name)
@@ -725,7 +790,7 @@ class StructuralTests(unittest.TestCase):
             self.assertEqual(run_generator(["-d", d, "--gid", "1234"]), 0)
             for cdiclass in ("gpu", "v4l2", "dmaheap"):
                 devicegids = self._device_gids(
-                    self._spec(d, "qualcomm-%s.json" % cdiclass))
+                    self._spec(d, SPEC_FILES[cdiclass]))
                 self.assertTrue(devicegids, cdiclass)
                 for name, gids in devicegids.items():
                     self.assertEqual(gids, [1234], "%s %s" % (cdiclass, name))
@@ -737,7 +802,7 @@ class StructuralTests(unittest.TestCase):
             self.assertEqual(
                 run_generator(["-d", d, "--gid", "1234"],
                               node_gids=ALL_NODES_STAT), 0)
-            devicegids = self._device_gids(self._spec(d, "qualcomm-gpu.json"))
+            devicegids = self._device_gids(self._spec(d, SPEC_FILES["gpu"]))
             self.assertTrue(devicegids)
             for name, gids in devicegids.items():
                 self.assertEqual(gids, [1234], name)
@@ -763,7 +828,7 @@ class ValidationTests(unittest.TestCase):
         return proc.returncode, proc.stdout
 
     def _write_spec(self, spec_dir, cdiclass, spec):
-        path = Path(spec_dir) / ("qualcomm-%s.json" % cdiclass)
+        path = Path(spec_dir) / (SPEC_FILES[cdiclass])
         with open(path, "w") as f:
             json.dump(spec, f)
         return path
@@ -824,13 +889,9 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             cdi_dir = Path(d) / "run" / "cdi"
             written = sorted(p.name for p in cdi_dir.glob("*.json"))
-            self.assertEqual(written, [
-                "qualcomm-dmaheap.json",
-                "qualcomm-fastrpc-adsp.json",
-                "qualcomm-fastrpc-cdsp.json",
-                "qualcomm-gpu.json",
-                "qualcomm-v4l2.json",
-            ])
+            # Asked of the fixture rather than spelled out, so a class added
+            # later is covered here without a second list to keep in step.
+            self.assertEqual(written, sorted(FAKE_CDI_FILES))
             self._assert_valid(cdi_dir)
 
     def test_malformed_spec_is_rejected(self):

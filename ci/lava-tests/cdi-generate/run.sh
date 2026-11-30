@@ -62,7 +62,16 @@ json_failures=0
 for json_file in "${json_files[@]}"; do
     if ! python3 - "$json_file" <<'PY'
 import json
+import os
 import sys
+
+# The vendors the generator emits kinds under, and the file name prefix a spec
+# of each is written with: qualcomm.com/gpu in qualcomm-gpu.json, and the
+# kernel's own interfaces as linux.org/v4l2 in linux-v4l2.json.
+VENDOR_FILE_PREFIXES = {
+    "qualcomm.com": "qualcomm",
+    "linux.org": "linux",
+}
 
 with open(sys.argv[1], encoding="utf-8") as source:
     spec = json.load(source)
@@ -71,8 +80,16 @@ if not isinstance(spec, dict):
     raise ValueError("CDI spec must be a JSON object")
 if not isinstance(spec.get("cdiVersion"), str):
     raise ValueError("CDI spec has no cdiVersion")
-if not str(spec.get("kind", "")).startswith("qualcomm.com/"):
-    raise ValueError("CDI spec kind is not in the qualcomm.com namespace")
+vendor, _, cdiclass = str(spec.get("kind", "")).partition("/")
+if vendor not in VENDOR_FILE_PREFIXES or not cdiclass:
+    raise ValueError("CDI spec kind %r is not in a namespace the generator "
+                     "emits (%s)" % (spec.get("kind"),
+                                     ", ".join(VENDOR_FILE_PREFIXES)))
+# The kind is readable off the file holding it, so the file name has to match.
+expected = "%s-%s.json" % (VENDOR_FILE_PREFIXES[vendor], cdiclass)
+if os.path.basename(sys.argv[1]) != expected:
+    raise ValueError("CDI spec of kind %s is in %s, expected %s"
+                     % (spec["kind"], os.path.basename(sys.argv[1]), expected))
 if not isinstance(spec.get("devices"), list) or not spec["devices"]:
     raise ValueError("CDI spec has no devices")
 PY
