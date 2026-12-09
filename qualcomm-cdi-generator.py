@@ -398,6 +398,23 @@ DSP_SYMLINK_GLOB = '/usr/lib/dsp/*/*'
 # own, which on a read-only rootfs could not be written anyway.
 DSP_FIRMWARE_MOUNT_OPTIONS = ("nosuid", "ro", "bind")
 
+# Mode for the device node the runtime creates inside the container, carried on
+# every deviceNodes entry. 0660 is rw for the owner and rw for the group, which
+# with the gid named on the same entry is what lets the container user open the
+# node: it reaches the device as a member of the group owning it (see
+# generate_devicenodes_cdi() and node_additional_gids()), and a mode that left
+# the group bits off would hand it a node it still could not open.
+#
+# Nothing is granted to others, so the node is no more reachable inside the
+# container than the group it belongs to allows, and nothing on the host is
+# touched either way -- this is the mode of the node the runtime creates in the
+# container, not of the host node it was resolved from.
+#
+# JSON has no octal literal and the runtimes parse these files as strict JSON,
+# so 0o660 is serialised as the decimal 432 that a mode really is. '0660' in
+# the file would not parse at all.
+DEVICE_NODE_FILE_MODE = 0o660
+
 # DSP firmware files mounted individually into DSP_FIRMWARE_CONTAINER_DIR, as
 # globs relative to a host DSP firmware directory, per device class. Their
 # sub-path is preserved, so cdsp/fastrpc_shell_unsigned_3 lands on
@@ -603,8 +620,8 @@ def node_gid_map(cdiclass: str, nodes: list[str] | None = None,
     a single board: a target may expose /dev/video0 in 'video' while a node
     alongside it belongs to a vendor group. Collapsing those to one gid would
     leave every node outside the winning group unopenable, so each node keeps
-    its own and each device grants the groups of the nodes it hands over (see
-    node_additional_gids()).
+    its own, and each device grants the groups of the paths it actually hands
+    over (see node_additional_gids()).
 
     That read is the only thing a gid comes from. A node that could not be
     stat()ed -- one that disappeared between the glob and the stat -- is left
@@ -1439,9 +1456,9 @@ def socket_container_edits(mounts: list[dict],
     additionalGids is the group of each socket this device mounts, read off the
     host socket by node_gid_map() and keyed on the host path the mount came
     from. It is the whole of how these classes are reached: a socket is passed
-    through as a mount, and a mount carries no gid or mode of its own, so the
-    container opens the socket with the host's permissions still on it and
-    joining its group is the only way in.
+    through as a mount, and a mount carries no gid or mode of its own the way a
+    deviceNodes entry does, so the container opens the socket with the host's
+    permissions still on it and joining its group is the only way in.
 
     The fields are emitted in ContainerEdits struct order -- env, mounts,
     additionalGids -- and each is left out when it has nothing in it: a device
@@ -1493,10 +1510,11 @@ def generate_sockets_cdi(nickname: str, sockets: list[str],
     socket_env_entries()). Nothing is set at the spec level, so no variable
     reaches a container that was not handed the socket it names.
 
-    gidmap is the group of each host socket, from node_gid_map(). Each device
-    grants the groups of the sockets it mounts and no others, so a container
-    asking for one session's display joins that session's group alone, and
-    '<nickname>:all' every group among them (see socket_container_edits()).
+    Each device grants the groups of its own sockets too, read off the host
+    paths by node_gid_map() and the only way these classes are reached at all,
+    a mount carrying no permissions of its own (see socket_container_edits()).
+    A per-socket device therefore grants one group and not every group the
+    class spans.
 
     '<nickname>:all' carries every mount, and with it every group, but names no
     socket: the variables each hold one value and would have to point at one of
@@ -1546,12 +1564,29 @@ def generate_devicenodes_cdi(nickname: str, filesglob: list[str],
     filesglob:   the device nodes to expose
     pernode:     emit one device per node (renderD128, video0, ...)
     catchall:    emit the '<nickname>:all' device covering every node at once
-    gidmap:      the group to grant for each node, from node_gid_map()
+    gidmap:      the group to name for each node, from node_gid_map()
+
+    A deviceNodes entry is the path, the node's group and the mode to create it
+    with. The type and major/minor the runtime still fills in from the host
+    node it resolves, and no uid is named, so the node keeps the identity the
+    host gave it in every respect the spec does not spell out.
+
+    The gid is the group that owns the node on this board, the same one the
+    device grants through additionalGids (see node_additional_gids()), and the
+    mode is DEVICE_NODE_FILE_MODE. Both describe the node the runtime creates
+    inside the container, not the host node: together they make it openable by
+    a container user that joined the group, on a runtime that creates the node
+    fresh rather than carrying the host's ownership and mode over with it.
+    Nothing on the host is read other than the group, and nothing on it is
+    changed.
+
+    A node missing from gidmap is emitted without a gid, there being no group
+    read for it to name, and keeps the mode.
 
     Each device grants the groups of its own nodes and no others, so asking for
     'video0' joins the group owning /dev/video0 and not whatever group the node
     beside it happens to be in. A catch-all device hands over every node and so
-    grants every group among them (see node_additional_gids()).
+    grants every group among them.
 
     A class assembled from several globs calls this once per glob, with
     catchall=False on all but one so the ':all' device is not defined twice, and
@@ -1561,12 +1596,25 @@ def generate_devicenodes_cdi(nickname: str, filesglob: list[str],
     """
     if filesglob:
         logging.info("Generating CDI entries for '%s' with %d node(s)", nickname, len(filesglob))
+        def node_entry(node: str) -> dict:
+            # One deviceNodes entry: the path, the group resolved for that node
+            # where there is one, and the mode to create the node with. The gid
+            # is per node because one class can span several groups on a board,
+            # which is the same reason node_gid_map() resolves it per node; the
+            # mode is the same for every node (see DEVICE_NODE_FILE_MODE).
+            entry = {"path": node}
+            nodegid = (gidmap or {}).get(node)
+            if nodegid is not None:
+                entry["gid"] = nodegid
+            entry["fileMode"] = DEVICE_NODE_FILE_MODE
+            return entry
+
         def node_container_edits(nodes: list[str]) -> dict:
             # The containerEdits of one device: the nodes it hands over and the
             # groups owning them. deviceNodes comes before additionalGids, the
             # order the ContainerEdits struct declares them in, and the groups
             # are left out when the nodes named none.
-            edits = {"deviceNodes": [{"path": node} for node in nodes]}
+            edits = {"deviceNodes": [node_entry(node) for node in nodes]}
             devicegids = node_additional_gids(
                 (gidmap or {}).get(node) for node in nodes)
             if devicegids:
@@ -1711,9 +1759,9 @@ def build_cdi_spec(cdiclass: str, devices: list[dict],
     Every spec carries the SPEC_ANNOTATIONS note marking the file as generated,
     since JSON has no comment to put it in.
 
-    Access is expressed entirely through additionalGids: the container joins
-    the groups owning the paths the device it asked for hands over, and nothing
-    is changed on the host filesystem.
+    Access is expressed entirely through additionalGids and the gid on each
+    node: the container joins the groups owning the paths the device it asked
+    for hands over, and nothing is changed on the host filesystem.
 
     This function is pure (no filesystem access) so the generated spec can be
     validated by the upstream 'cdi' tool in the unit tests.
