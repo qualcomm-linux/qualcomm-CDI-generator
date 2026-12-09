@@ -131,7 +131,9 @@ for either is unaffected by the card and kgsl nodes being added:
 ```
 
 Note that the GPU nodes frequently span two groups — the render node belongs to
-`render` while the card node belongs to `video` — which is handled per node; see
+`render` while the card node belongs to `video` — which is handled per node, and
+each device grants only the groups of the nodes it hands over, so asking for
+`renderD128` does not join the `card0` group; see
 [Group access](#group-access).
 
 #### Socket-backed classes
@@ -341,10 +343,11 @@ own** — `audio0`, `display0` and upwards — because a host can run several of
 each, one per session, and a container asking for a display is asking for one of
 them, not for every display on the machine.
 
-Each of those devices carries the variables naming its own socket, which is
-what makes asking for one of them enough (see
-[The container environment](#the-container-environment)): `display1` sets
-`WAYLAND_DISPLAY=wayland-1` and says nothing about `wayland-0`.
+Each of those devices carries the variables naming its own socket, and grants
+the group owning it, which is what makes asking for one of them enough (see
+[The container environment](#the-container-environment) and
+[Group access](#group-access)): `display1` sets `WAYLAND_DISPLAY=wayland-1`,
+joins the group of that session's socket, and says nothing about `wayland-0`.
 
 Every socket is indexed, however many there are, and the plain class name is an
 alias of the first one: `display` carries exactly what `display0` does. So
@@ -360,9 +363,10 @@ in, or PipeWire starting beside PulseAudio, only adds `display1` or `audio1`:
 The index is a position, lowest session uid first and PulseAudio before
 PipeWire, so a session with a lower uid than those already running moves the
 ones after it up by one, exactly as their container-side numbers move.
-`display:all` and `audio:all` carry every socket of the class at once, but
-name no socket. `camera` has one system-wide socket and no sessions to tell
-apart, so the class name is already the name of the only device there is.
+`display:all` and `audio:all` carry every socket of the class at once, and
+grant every group among them, but name no socket. `camera` has one system-wide
+socket and no sessions to tell apart, so the class name is already the name of
+the only device there is.
 
 ```shell
 # docker run --device qualcomm.com/camera=camera --device linux.org/audio=audio \
@@ -464,6 +468,35 @@ and `dmaheap-system:all` hands over every heap found.
 
 ### Group access
 
+A generated `deviceNodes` entry is the path, the node's group and the mode to
+create it with:
+
+```json
+          {
+            "path": "/dev/dma_heap/system",
+            "gid": 1000,
+            "fileMode": 432
+          }
+```
+
+The `gid` is the group that owns the node on this board, so the node the runtime
+creates inside the container belongs to the group the container is being put
+into. It is named per node, because one class can span several groups.
+
+`fileMode` is **432, which is octal 0660** — `rw-rw----`. JSON has no octal
+literal and the runtimes parse these files as strict JSON, so the mode is
+written as the decimal number a mode really is; `0660` in the file would not
+parse at all. The group bits are the point: the container user opens the node as
+a member of the group named next to it, so a mode without them would hand the
+container a node it still could not open. Nothing is granted to others.
+
+Both fields describe the node the runtime creates **inside the container**, not
+the host node they were resolved from. The host's nodes keep their own ownership
+and mode — the generator reads the group and changes nothing. The type and
+major/minor the runtime still fills in from the host node, and no `uid` is
+named: the group is what access is expressed through, and naming an owner would
+hand the node to a user the spec has no business choosing.
+
 A container reaches the device nodes and sockets a spec hands it by being put
 into the groups that own them. That is `containerEdits.additionalGids`: the
 groups owning the host paths, added to the container's supplementary groups and
@@ -476,10 +509,10 @@ it asked for:
 
 ```json
     {
-      "name": "video0",
+      "name": "card0",
       "containerEdits": {
         "deviceNodes": [
-          { "path": "/dev/video0" }
+          { "path": "/dev/dri/card0", "gid": 44, "fileMode": 432 }
         ],
         "additionalGids": [ 44 ]
       }
@@ -489,10 +522,10 @@ it asked for:
 CDI allows `additionalGids` on any `containerEdits`, the spec's own or a single
 device's, and the device is where it belongs. The spec level applies to every
 device in the file, so a grant there would put every container into every group
-the class spans whatever it asked for: a request for `/dev/video0` would also
-join the vendor group of the node beside it — a group the container was handed
-no path for. A device grants one group, or the groups of the several paths it
-hands over, and no more.
+the class spans whatever it asked for: a request for `renderD128` would also
+join the group of the `card0` beside it — a group the container was handed no
+path for. A device grants one group, or the groups of the several paths it hands
+over, and no more.
 
 No spec carries a top-level `containerEdits.additionalGids` at all.
 
@@ -521,15 +554,11 @@ grants every group among them:
 
 | Device | Hands over | `additionalGids` |
 |--------|------------|------------------|
-| `video0` | `/dev/video0` (group 44) | `[ 44 ]` |
-| `video32` | `/dev/video32` (group 1002) | `[ 1002 ]` |
-| `video:all` | every video node | `[ 44, 1002 ]` |
 | `renderD128` | `/dev/dri/renderD128` (group 110) | `[ 110 ]` |
 | `card0` | `/dev/dri/card0` (group 44) | `[ 44 ]` |
 | `kgsl-3d0` | `/dev/kgsl-3d0` (group 110) | `[ 110 ]` |
 | `renderD:all` | every render node | `[ 110 ]` |
 | `gpu:all` | every node of the class | `[ 44, 110 ]` |
-| `dmaheap-system` | `/dev/dma_heap/system` (group 1000) | `[ 1000 ]` |
 
 Granting only the most common group on a device handing over several paths would
 leave exactly the paths that differ unreachable inside the container. Granting
@@ -541,13 +570,14 @@ device node, and a per-socket device grants that session's group alone:
 
 | Device | Hands over | `additionalGids` |
 |--------|------------|------------------|
-| `display0` | session 1000's Wayland socket | `[ 1000 ]` |
+| `display`, `display0` | session 1000's Wayland socket | `[ 1000 ]` |
 | `display1` | session 1001's Wayland socket | `[ 1001 ]` |
 | `display:all` | both sockets | `[ 1000, 1001 ]` |
 
-A socket is passed through as a mount, and a mount carries no `gid` or mode of
-its own, so the container opens the socket with the host's permissions still on
-it and joining its group is the only way in. Everything else is identical.
+A socket is passed through as a mount, and a mount carries no `gid` or
+`fileMode` of its own the way a `deviceNodes` entry does — the container opens
+the socket with the host's permissions still on it, so joining its group is the
+only way in. Everything else is identical.
 
 A container whose user needs one of those groups as a supplementary group gets
 it from the spec; one that needs some other group is given it on the `docker
@@ -561,17 +591,17 @@ belongs.
 
 | The path | What the spec says |
 |----------|--------------------|
-| could not be `stat()`ed — it vanished between the glob and the `stat` | nothing granted for it |
-| is owned by group `root` | nothing granted for it |
-| is owned by any other group | that group, in `additionalGids` |
+| could not be `stat()`ed — it vanished between the glob and the `stat` | no `gid` on the entry, nothing granted by the devices handing it over |
+| is owned by group `root` | no `gid` on the entry, nothing granted by the devices handing it over |
+| is owned by any other group | that group, on the entry and in the `additionalGids` of every device handing it over |
 
 A `root:root` node is passed over because it has no group to join in the first
 place, and the runtime drops a `0` entry from `additionalGids`, so honouring it
 would grant an unprivileged container nothing.
 
 Nothing is substituted in either case — no group name looked up for the class,
-no number compiled into the generator. A spec names the groups owning the paths
-it hands over and no group picked for the container, and no number would be the
+no number compiled into the generator. A device names the groups owning the
+paths it hands over and no group picked for the container, and no number would be the
 right one to pick anyway: `1000` is the container user's primary group under
 qualcomm-linux (user `weston`) but not under every image, Debian/Ubuntu having
 user `ubuntu` at uid 1000 with primary gid 1001. The nodes a working target
@@ -584,8 +614,9 @@ DEBUG: /dev/dma_heap/system is owned by group root, naming no group for it
 ```
 
 > **Note:** a node the host leaves `root:root` is therefore reachable only by a
-> container running as root. There is no group to grant for it. Pass `--gid` if
-> such a node has to be reached by an unprivileged container user.
+> container running as root. There is no group to grant for it, and the node the
+> runtime creates inside the container is `rw-rw----` with no `gid` named. Pass
+> `--gid` if such a node has to be reached by an unprivileged container user.
 
 Override the resolution for all classes at once:
 
@@ -826,7 +857,7 @@ INFO: Completed Qualcomm CDI generation
 
 ### CDI file structure
 
-The tool writes one JSON file per device class. Each file has a `kind` of `<vendor>/<class>` and is named after that vendor — `qualcomm-gpu.json` holds `qualcomm.com/gpu` and `linux-v4l2.json` holds `linux.org/v4l2` — so a kind is readable off the file holding it. The `fastrpc` files additionally include bind-mounts for the individual Hexagon firmware files their own DSP's FastRPC client opens, presented under `/usr/lib/dsp/` and taken from the board directory the hexagon-dsp configuration names (see [DSP firmware mounts](#dsp-firmware-mounts)), since those binaries are tightly coupled to the in-kernel firmware loader.
+The tool writes one JSON file per device class. A `deviceNodes` entry is the node's path, its owning group as `gid` and a `fileMode` of 432 (octal 0660), and every device grants the groups of its own paths through `additionalGids`; see [Group access](#group-access). Each file has a `kind` of `<vendor>/<class>` and is named after that vendor — `qualcomm-gpu.json` holds `qualcomm.com/gpu` and `linux-v4l2.json` holds `linux.org/v4l2` — so a kind is readable off the file holding it. The `fastrpc` files additionally include bind-mounts for the individual Hexagon firmware files their own DSP's FastRPC client opens, presented under `/usr/lib/dsp/` and taken from the board directory the hexagon-dsp configuration names (see [DSP firmware mounts](#dsp-firmware-mounts)), since those binaries are tightly coupled to the in-kernel firmware loader.
 
 #### Vendor namespaces
 
@@ -909,28 +940,36 @@ every generated file carries it):
     {
       "name": "renderD128",
       "containerEdits": {
-        "deviceNodes": [ { "path": "/dev/dri/renderD128" } ],
+        "deviceNodes": [
+          { "path": "/dev/dri/renderD128", "gid": 110, "fileMode": 432 }
+        ],
         "additionalGids": [ 110 ]
       }
     },
     {
       "name": "renderD:all",
       "containerEdits": {
-        "deviceNodes": [ { "path": "/dev/dri/renderD128" } ],
+        "deviceNodes": [
+          { "path": "/dev/dri/renderD128", "gid": 110, "fileMode": 432 }
+        ],
         "additionalGids": [ 110 ]
       }
     },
     {
       "name": "card0",
       "containerEdits": {
-        "deviceNodes": [ { "path": "/dev/dri/card0" } ],
+        "deviceNodes": [
+          { "path": "/dev/dri/card0", "gid": 44, "fileMode": 432 }
+        ],
         "additionalGids": [ 44 ]
       }
     },
     {
       "name": "kgsl-3d0",
       "containerEdits": {
-        "deviceNodes": [ { "path": "/dev/kgsl-3d0" } ],
+        "deviceNodes": [
+          { "path": "/dev/kgsl-3d0", "gid": 110, "fileMode": 432 }
+        ],
         "additionalGids": [ 110 ]
       }
     },
@@ -938,9 +977,9 @@ every generated file carries it):
       "name": "gpu:all",
       "containerEdits": {
         "deviceNodes": [
-          { "path": "/dev/dri/card0" },
-          { "path": "/dev/dri/renderD128" },
-          { "path": "/dev/kgsl-3d0" }
+          { "path": "/dev/dri/card0", "gid": 44, "fileMode": 432 },
+          { "path": "/dev/dri/renderD128", "gid": 110, "fileMode": 432 },
+          { "path": "/dev/kgsl-3d0", "gid": 110, "fileMode": 432 }
         ],
         "additionalGids": [ 44, 110 ]
       }
@@ -952,8 +991,14 @@ every generated file carries it):
 The short arrays are folded onto one line above for brevity; the generator puts
 each element on its own line.
 
-Access is expressed by `additionalGids` alone, on each device (see [Group
-access](#group-access)); there are no `hooks` in any generated file.
+There is no top-level `containerEdits` here at all: every group is on the device
+whose paths it owns, so `card0` grants 44 and `renderD128` grants 110, while
+`gpu:all`, which hands over both, grants both. The `fastrpc` files are the one
+place a spec-level `containerEdits` appears, carrying the DSP firmware mounts,
+which belong to every device of the class rather than to one of them.
+
+Access is expressed by `additionalGids` and the `gid` on each node alone (see
+[Group access](#group-access)); there are no `hooks` in any generated file.
 
 ## Validating generated CDI files
 
